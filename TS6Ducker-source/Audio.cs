@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 
 namespace TS6Ducker;
 
@@ -8,7 +9,10 @@ public interface IAudioSession : IDisposable
     string Key { get; }
     string DeviceId { get; }
     string InstanceId { get; }
+    string SessionId { get; }
     string ProcessName { get; }
+    bool Active { get; }
+    bool Expired { get; }
     float Volume { get; set; }
 }
 public interface IAudioBackend { List<IAudioSession> Enumerate(); }
@@ -31,21 +35,27 @@ public sealed class WindowsAudio : IAudioBackend
                         var session = sessions[i];
                         try
                         {
-                            if (session.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) { session.Dispose(); continue; }
+                            var state = session.State;
                             string process = "System sounds";
                             if (!session.IsSystemSoundsSession)
                             {
-                                using var p = Process.GetProcessById((int)session.GetProcessID);
-                                process = p.ProcessName;
-                                // Exclude every TeamSpeak subprocess, including Chromium audio services.
                                 try
                                 {
+                                    using var p = Process.GetProcessById((int)session.GetProcessID);
+                                    process = p.ProcessName;
+                                    // Exclude TeamSpeak's audio subprocesses too.
                                     string path = p.MainModule?.FileName ?? "";
                                     if (path.Contains("TeamSpeak", StringComparison.OrdinalIgnoreCase)) process = "TeamSpeak";
                                 }
-                                catch { if (!process.Contains("teamspeak", StringComparison.OrdinalIgnoreCase)) { session.Dispose(); continue; } }
+                                catch
+                                {
+                                    if (state == AudioSessionState.AudioSessionStateActive) { session.Dispose(); continue; }
+                                    // A session can outlive its process. Its instance ID
+                                    // still lets us restore a volume we changed.
+                                    process = "";
+                                }
                             }
-                            result.Add(new WindowsSession(device.ID, session, process));
+                            result.Add(new WindowsSession(device.ID, session, process, state));
                         }
                         catch { session.Dispose(); }
                     }
@@ -55,18 +65,22 @@ public sealed class WindowsAudio : IAudioBackend
         }
         return result;
     }
-    private sealed class WindowsSession(string deviceId, AudioSessionControl control, string process) : IAudioSession
+    private sealed class WindowsSession(string deviceId, AudioSessionControl control, string process, AudioSessionState state) : IAudioSession
     {
         public string Key => deviceId + "|" + InstanceId;
         public string DeviceId => deviceId;
         public string InstanceId { get; } = control.GetSessionInstanceIdentifier;
+        public string SessionId { get; } = control.GetSessionIdentifier;
         public string ProcessName => process;
+        public bool Active => state == AudioSessionState.AudioSessionStateActive;
+        public bool Expired => state == AudioSessionState.AudioSessionStateExpired;
         public float Volume { get => control.SimpleAudioVolume.Volume; set => control.SimpleAudioVolume.Volume = Math.Clamp(value, 0, 1); }
         public void Dispose() => control.Dispose();
     }
 }
 
-public record VolumeEntry(string Key, string DeviceId, string InstanceId, string ProcessName, float Original, float Last, float Previous);
+public record VolumeEntry(string Key, string DeviceId, string InstanceId, string ProcessName,
+    float Original, float Last, float Previous, string? SessionId = null);
 
 // Journal is committed BEFORE each mixer write. Last and Previous cover a crash inside that write.
 public sealed class VolumeController
@@ -99,12 +113,21 @@ public sealed class VolumeController
         var sessions = backend.Enumerate();
         try
         {
-            SeenApps = sessions.Select(x => x.ProcessName).Distinct().OrderBy(x => x).ToArray();
-            foreach (var session in sessions)
+            SeenApps = sessions.Where(x => !x.Expired && x.ProcessName.Length > 0)
+                .Select(x => x.ProcessName).Distinct().OrderBy(x => x).ToArray();
+            var liveKeys = sessions.Where(x => !x.Expired).Select(x => x.Key).ToHashSet();
+            var liveByIdentity = sessions.Where(x => !x.Expired && x.SessionId.Length > 0)
+                .ToLookup(x => (x.DeviceId, x.SessionId));
+            var missingByIdentity = entries.Values.Where(x => !liveKeys.Contains(x.Key) && !string.IsNullOrEmpty(x.SessionId))
+                .ToLookup(x => (x.DeviceId, x.SessionId));
+            foreach (var session in sessions.OrderBy(x => x.Active))
             {
                 try
                 {
                     bool tracked = entries.TryGetValue(session.Key, out var e);
+                    if (!tracked && !session.Active) continue;
+                    if (session.Expired && liveByIdentity[(session.DeviceId, session.SessionId)].Any())
+                        continue; // A successor may already have inherited the saved volume.
                     float current = session.Volume;
                     bool excluded = Excluded(session.ProcessName, s);
                     if (tracked && Math.Abs(current - e!.Last) > .002f && Math.Abs(current - e.Previous) > .002f)
@@ -112,16 +135,46 @@ public sealed class VolumeController
                         // A user/application changed this mixer slider. Respect that value for this utterance.
                         entries.Remove(session.Key); userOverrides.Add(session.Key); Commit(); continue;
                     }
-                    if (duck && !excluded && !userOverrides.Contains(session.Key))
+                    bool shouldDuck = duck && session.Active && !excluded && !userOverrides.Contains(session.Key);
+                    if (!tracked && session.SessionId.Length > 0)
                     {
-                        e ??= new VolumeEntry(session.Key, session.DeviceId, session.InstanceId, session.ProcessName, current, current, current);
+                        var identity = (session.DeviceId, session.SessionId);
+                        var candidates = missingByIdentity[identity].Where(x => entries.ContainsKey(x.Key)).ToArray();
+                        // The persistent identifier can be shared by concurrent
+                        // instances. Only transfer a baseline for an unambiguous match.
+                        if (candidates.Length == 1 && liveByIdentity[identity].Count() == 1)
+                        {
+                            var old = candidates[0];
+                            entries.Remove(old.Key);
+                            fadeFrom.Remove(old.Key);
+                            if (Math.Abs(current - old.Last) <= .002f || Math.Abs(current - old.Previous) <= .002f)
+                            {
+                                e = new VolumeEntry(session.Key, session.DeviceId, session.InstanceId,
+                                    session.ProcessName, old.Original, current, current, session.SessionId);
+                                float target = shouldDuck ? e.Original * s.RemainingPercent / 100f : e.Original;
+                                Write(session, e, current, target);
+                                if (!shouldDuck) { entries.Remove(session.Key); Commit(); }
+                            }
+                            else
+                            {
+                                // The reopened app already has a different volume.
+                                userOverrides.Add(session.Key);
+                                Commit();
+                            }
+                            continue;
+                        }
+                    }
+                    if (shouldDuck)
+                    {
+                        e ??= new VolumeEntry(session.Key, session.DeviceId, session.InstanceId,
+                            session.ProcessName, current, current, current, session.SessionId);
                         float target = e.Original * s.RemainingPercent / 100f;
                         if (Math.Abs(target - current) < .0001f) continue;
                         Write(session, e, current, target);
                     }
                     else if (tracked)
                     {
-                        float progress = immediate || excluded || s.FadeMs == 0 ? 1 : Math.Clamp((now - fadeStart) / (float)s.FadeMs, 0, 1);
+                        float progress = immediate || !session.Active || excluded || s.FadeMs == 0 ? 1 : Math.Clamp((now - fadeStart) / (float)s.FadeMs, 0, 1);
                         float start = fadeFrom.GetValueOrDefault(session.Key, e!.Last);
                         float target = start + (e!.Original - start) * progress;
                         Write(session, e, current, target);

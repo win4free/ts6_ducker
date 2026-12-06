@@ -6,10 +6,13 @@ internal static class SelfTests
 {
     private sealed class Session(string key, string process, float volume) : IAudioSession
     {
-        public string Key => key;
-        public string DeviceId => "test-device";
-        public string InstanceId => key;
+        public string Key { get; } = key;
+        public string DeviceId { get; init; } = "test-device";
+        public string InstanceId => Key;
+        public string SessionId { get; init; } = key;
         public string ProcessName => process;
+        public bool Active { get; set; } = true;
+        public bool Expired { get; init; }
         public float Volume { get; set; } = volume;
         public void Dispose() { }
     }
@@ -114,6 +117,48 @@ internal static class SelfTests
             var v = new VolumeController(new Backend(game, music, ts), _ => {});
             v.Tick(true, s, 0); Near(game.Volume, .2f); Near(music.Volume, .1f); Near(ts.Volume, .9f);
             v.Tick(false, s, 100, true); Near(game.Volume, .8f); Near(music.Volume, .4f); Assert(v.ChangedSessions == 0);
+        });
+        Check("Inactive audio restores during speech and ducks again when active", () => {
+            var app = new Session("first", "Game", .8f);
+            var volume = new VolumeController(new Backend(app), _ => {});
+            volume.Tick(true, s, 0); Near(app.Volume, .2f);
+            app.Active = false;
+            volume.Tick(true, s, 100); Near(app.Volume, .8f);
+            volume.Tick(true, s, 200); Near(app.Volume, .8f);
+            app.Active = true;
+            volume.Tick(true, s, 300); Near(app.Volume, .2f);
+        });
+        Check("Reopened app restores inherited volume after Ducker restarts", () => {
+            var first = new Session("first", "Game", .8f) { SessionId = "game" };
+            List<VolumeEntry> journal = [];
+            var volume = new VolumeController(new Backend(first), entries => journal = entries);
+            volume.Tick(true, s, 0);
+            var reopened = new Session("second", "Game", first.Volume) { SessionId = "game" };
+            volume = new VolumeController(new Backend(reopened), entries => journal = entries, journal);
+            volume.Tick(false, s, 100, true);
+            Near(reopened.Volume, .8f); Assert(journal.Count == 0);
+        });
+        Check("Reopening during speech ducks once from the original baseline", () => {
+            var first = new Session("first", "Game", .8f) { SessionId = "game" };
+            var backend = new Backend(first);
+            var volume = new VolumeController(backend, _ => {});
+            volume.Tick(true, s, 0);
+            var reopened = new Session("second", "Game", first.Volume) { SessionId = "game" };
+            backend.Sessions = [new Session("first", "", first.Volume) { SessionId = "game", Active = false, Expired = true }, reopened];
+            volume.Tick(true, s, 100); Near(reopened.Volume, .2f);
+            volume.Tick(false, s, 200, true); Near(reopened.Volume, .8f);
+        });
+        Check("Reopen recovery leaves other devices and new mixer settings alone", () => {
+            var first = new Session("first", "Game", .8f) { SessionId = "game" };
+            var backend = new Backend(first);
+            var volume = new VolumeController(backend, _ => {});
+            volume.Tick(true, s, 0);
+            var otherDevice = new Session("other", "Game", .2f) { DeviceId = "other", SessionId = "game" };
+            var reopened = new Session("second", "Game", .6f) { SessionId = "game" };
+            backend.Sessions = [otherDevice, reopened];
+            volume.Tick(false, s, 100, true);
+            Near(otherDevice.Volume, .2f); Near(reopened.Volume, .6f);
+            Assert(volume.ChangedSessions == 0);
         });
         Check("Ducking never compounds", () => { var x = new Session("g", "Game", .8f); var v = new VolumeController(new Backend(x), _ => {}); for (int i=0;i<20;i++) v.Tick(true,s,i*100); Near(x.Volume,.2f); });
         Check("New audio sessions are ducked during speech", () => { var b = new Backend(); var v = new VolumeController(b,_=>{}); v.Tick(true,s,0); var x = new Session("x","Game",.6f); b.Sessions.Add(x); v.Tick(true,s,100); Near(x.Volume,.15f); });

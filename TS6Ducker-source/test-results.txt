@@ -21,6 +21,10 @@ PASS Reused connection ID drops the previous server's clients
 PASS Late self speech after leaving cannot restart ducking
 PASS Late whisper after a client leaves waits for membership
 PASS Preserve independent mixer levels and exclude TeamSpeak
+PASS Inactive audio restores during speech and ducks again when active
+PASS Reopened app restores inherited volume after Ducker restarts
+PASS Reopening during speech ducks once from the original baseline
+PASS Reopen recovery leaves other devices and new mixer settings alone
 PASS Ducking never compounds
 PASS New audio sessions are ducked during speech
 PASS Fade restores original volume progressively
@@ -48,4 +52,4 @@ PASS Watcher launches once per TS run and re-arms after exit
 PASS Old settings keep automatic startup opt-in
 PASS All tray status icons are embedded and load
 
-49 passed; 0 failed.
+53 passed; 0 failed.

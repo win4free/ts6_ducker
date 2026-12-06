@@ -1,4 +1,4 @@
-#define AppVersion "0.4.4"
+#define AppVersion "0.4.5"
 #ifndef PackageDir
 #define PackageDir "publish"
 #endif
